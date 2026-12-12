@@ -23,6 +23,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/afero"
 	"github.com/spinframework/runtime-class-manager/internal/shim"
 )
@@ -63,7 +64,10 @@ func (c *Config) AddRuntime(shimPath string) error {
 		return nil
 	}
 
-	cfg := generateConfig(shimPath, runtimeName, c.runtimeOptions, data)
+	cfg, err := generateConfig(shimPath, runtimeName, c.runtimeOptions, data)
+	if err != nil {
+		return err
+	}
 
 	// Open file in append mode
 	file, err := c.hostFs.OpenFile(c.configPath, os.O_APPEND|os.O_WRONLY, 0o644) //nolint:mnd // file permissions
@@ -97,7 +101,26 @@ func (c *Config) RemoveRuntime(shimPath string) (changed bool, err error) {
 		return false, nil
 	}
 
-	cfg := generateConfig(shimPath, runtimeName, c.runtimeOptions, data)
+	cfg, err := generateConfig(shimPath, runtimeName, c.runtimeOptions, data)
+	if err != nil {
+		return false, err
+	}
+
+	// If the generated config is not found in the file, try the old domain selection logic.
+	if !strings.Contains(string(data), cfg) {
+		// Earlier RCM releases could use the wrong plugin domain for containerd
+		// config version 4 or version 3 with different formatting. Try the old
+		// selection logic to remove those entries.
+		domain := "io.containerd.grpc.v1.cri"
+		if strings.Contains(string(data), "version = 3") {
+			domain = "io.containerd.cri.v1.runtime"
+		}
+		cfg = generateRuntimeConfig(shimPath, runtimeName, c.runtimeOptions, domain)
+		if !strings.Contains(string(data), cfg) {
+			l.Warn("matching runtime config not found, skipping")
+			return false, nil
+		}
+	}
 
 	// Convert the file data to a string and replace the target string with an empty string.
 	modifiedData := strings.ReplaceAll(string(data), cfg, "")
@@ -115,14 +138,26 @@ func (c *Config) RestartRuntime() error {
 	return c.restarter.Restart()
 }
 
-func generateConfig(shimPath string, runtimeName string, runtimeOptions map[string]string, configData []byte) string {
-	// Config domain for containerd 1.0 (config version 2)
+func generateConfig(shimPath string, runtimeName string, runtimeOptions map[string]string, configData []byte) (string, error) {
+	var config struct {
+		Version int64 `toml:"version"`
+	}
+	if err := toml.Unmarshal(configData, &config); err != nil {
+		return "", fmt.Errorf("parse containerd config: %w", err)
+	}
+
+	// Containerd config versions 3 and later use the CRI runtime plugin;
+	// version 2 and unversioned configs use the legacy CRI plugin.
+	const criRuntimePluginMinConfigVersion = 3
 	domain := "io.containerd.grpc.v1.cri"
-	if strings.Contains(string(configData), "version = 3") {
-		// Config domain for containerd 2.0 (config version 3)
+	if config.Version >= criRuntimePluginMinConfigVersion {
 		domain = "io.containerd.cri.v1.runtime"
 	}
 
+	return generateRuntimeConfig(shimPath, runtimeName, runtimeOptions, domain), nil
+}
+
+func generateRuntimeConfig(shimPath string, runtimeName string, runtimeOptions map[string]string, domain string) string {
 	runtimeConfiguration := fmt.Sprintf(`
 # RCM runtime config for %s
 [plugins."%s".containerd.runtimes.%s]
