@@ -299,3 +299,107 @@ runtime_type = "/opt/rcm/bin/containerd-shim-spin-v1"
 		})
 	}
 }
+
+func TestConfig_RuntimeVersionSelection(t *testing.T) {
+	const (
+		configPath = "/etc/containerd/config.toml"
+		shimPath   = "/opt/rcm/bin/containerd-shim-spin-v1"
+		legacy     = "io.containerd.grpc.v1.cri"
+		modern     = "io.containerd.cri.v1.runtime"
+	)
+	tests := []struct {
+		name   string
+		config string
+		domain string
+	}{
+		{"missing version", "[plugins]\nversion = 3\n", legacy},
+		{"version 2", "version = 2\n# version = 3\n", legacy},
+		{"version 3 without spaces", "version=3\n", modern},
+		{"version 4", "version = 4\n", modern},
+		{"future version", "version = 30\n", modern},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			require.NoError(t, fs.MkdirAll("/etc/containerd", 0o755))
+			require.NoError(t, afero.WriteFile(fs, configPath, []byte(tt.config), 0o644))
+			c := NewConfig(fs, configPath, nil, map[string]string{"SystemdCgroup": "true"})
+
+			require.NoError(t, c.AddRuntime(shimPath))
+			data, err := afero.ReadFile(fs, configPath)
+			require.NoError(t, err)
+			assert.Equal(t, tt.config+`
+# RCM runtime config for spin-v1
+[plugins."`+tt.domain+`".containerd.runtimes.spin-v1]
+runtime_type = "/opt/rcm/bin/containerd-shim-spin-v1"
+[plugins."`+tt.domain+`".containerd.runtimes.spin-v1.options]
+SystemdCgroup = true`, string(data))
+
+			changed, err := c.RemoveRuntime(shimPath)
+			require.NoError(t, err)
+			assert.True(t, changed)
+			data, err = afero.ReadFile(fs, configPath)
+			require.NoError(t, err)
+			assert.Equal(t, tt.config, string(data))
+		})
+	}
+}
+
+func TestConfig_InvalidContainerdConfig(t *testing.T) {
+	const (
+		configPath = "/etc/containerd/config.toml"
+		shimPath   = "/opt/rcm/bin/containerd-shim-spin-v1"
+	)
+	for _, config := range []string{
+		"version = \"4\"\n",
+		"version = 4\n[invalid\n",
+	} {
+		t.Run(config, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			require.NoError(t, fs.MkdirAll("/etc/containerd", 0o755))
+			require.NoError(t, afero.WriteFile(fs, configPath, []byte(config), 0o644))
+			c := NewConfig(fs, configPath, nil, nil)
+
+			require.ErrorContains(t, c.AddRuntime(shimPath), "parse containerd config")
+			data, err := afero.ReadFile(fs, configPath)
+			require.NoError(t, err)
+			assert.Equal(t, config, string(data))
+
+			configWithRuntime := config + "# spin-v1\n"
+			require.NoError(t, afero.WriteFile(fs, configPath, []byte(configWithRuntime), 0o644))
+			changed, err := c.RemoveRuntime(shimPath)
+			require.ErrorContains(t, err, "parse containerd config")
+			assert.False(t, changed)
+			data, err = afero.ReadFile(fs, configPath)
+			require.NoError(t, err)
+			assert.Equal(t, configWithRuntime, string(data))
+		})
+	}
+}
+
+func TestConfig_RemovePreviouslyGeneratedRuntime(t *testing.T) {
+	const (
+		configPath = "/etc/containerd/config.toml"
+		shimPath   = "/opt/rcm/bin/containerd-shim-spin-v1"
+	)
+	for _, version := range []string{"version = 4\n", "version=3\n"} {
+		t.Run(version, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			require.NoError(t, fs.MkdirAll("/etc/containerd", 0o755))
+			config := version + `
+# RCM runtime config for spin-v1
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.spin-v1]
+runtime_type = "/opt/rcm/bin/containerd-shim-spin-v1"
+`
+			require.NoError(t, afero.WriteFile(fs, configPath, []byte(config), 0o644))
+			c := NewConfig(fs, configPath, nil, nil)
+
+			changed, err := c.RemoveRuntime(shimPath)
+			require.NoError(t, err)
+			assert.True(t, changed)
+			data, err := afero.ReadFile(fs, configPath)
+			require.NoError(t, err)
+			assert.Equal(t, version, string(data))
+		})
+	}
+}
